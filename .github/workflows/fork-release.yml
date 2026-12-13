@@ -1,6 +1,6 @@
 name: Fork release
 
-# Builds the Linux binary kache-action installs, for tags like `1.2.2-fork.1`.
+# Builds the binaries kache-action installs, for tags like `1.2.2-fork.1`, named as upstream names its own.
 # Upstream's `v*` tags run ci.yml, which needs the upstream signing secrets.
 on:
   push:
@@ -10,24 +10,61 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    runs-on: ubuntu-latest
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
     env:
       KACHE_VERSION: ${{ github.ref_name }}
+      # The CRT linked in, as upstream does, so kache.exe runs without the VC++ Redistributable.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
-      - uses: taiki-e/install-action@v2
+      - if: runner.os == 'Linux'
+        uses: taiki-e/install-action@v2
         with:
           tool: cross
-      - run: cross build --release --locked --target x86_64-unknown-linux-musl --bin kache
+      - if: runner.os == 'Linux'
+        run: cross build --release --locked --target ${{ matrix.target }} --bin kache
+      - if: runner.os != 'Linux'
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin kache
       - name: Package
+        shell: bash
         run: |
-          archive=kache-x86_64-unknown-linux-musl.tar.gz
-          tar -czf "$archive" -C target/x86_64-unknown-linux-musl/release kache
-          sha256sum "$archive" > "$archive.sha256"
+          cd target/${{ matrix.target }}/release
+          if [ "$RUNNER_OS" = Windows ]; then
+            archive=kache-${{ matrix.target }}.zip
+            7z a -tzip "$archive" kache.exe
+          else
+            archive=kache-${{ matrix.target }}.tar.gz
+            tar -czf "$archive" kache
+          fi
+          if command -v sha256sum > /dev/null; then sha256sum "$archive"; else shasum -a 256 "$archive"; fi > "$archive.sha256"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          mv "$archive" "$archive.sha256" "$GITHUB_WORKSPACE/dist/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kache-${{ matrix.target }}
+          path: dist/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" kache-x86_64-unknown-linux-musl.tar.gz kache-x86_64-unknown-linux-musl.tar.gz.sha256 \
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" --notes "kache $GITHUB_REF_NAME with the fixes on the branch it was tagged from." --prerelease
